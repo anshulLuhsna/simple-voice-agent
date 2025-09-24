@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Groq + Cartesia Voice Agent</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- Ricky VAD (script-tag usage with assets on CDN) -->
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.27/dist/bundle.min.js"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 24px; max-width: 700px; margin: 0 auto; }
+    button { padding: 10px 14px; border-radius: 10px; border: 0; cursor: pointer; }
+    .log { white-space: pre-wrap; background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 10px; min-height: 120px; }
+  </style>
+</head>
+<body>
+  <h1>🎙️ Simple Voice Agent (Groq STT/LLM + Cartesia TTS + VAD)</h1>
+
+  <p>
+    <button id="toggle">Start</button>
+  </p>
+  <div class="log" id="log"></div>
+
+  <script>
+    const logEl = document.getElementById('log');
+    function log(msg) { logEl.textContent += msg + '\n'; logEl.scrollTop = logEl.scrollHeight; }
+
+    // Connect WebSocket to our Node server
+    const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://')
+                  + location.host + '/ws';
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+
+    ws.onopen = () => log('WS connected.');
+    ws.onclose = () => log('WS closed.');
+    ws.onerror = (e) => log('WS error: ' + e.message);
+
+    ws.onmessage = async (ev) => {
+      if (typeof ev.data === 'string') {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'transcript') log('👤 You: ' + msg.text);
+        if (msg.type === 'assistant_text') log('🤖 Bot: ' + msg.text);
+        if (msg.type === 'error') log('❌ ' + msg.error);
+        return;
+      }
+
+      // Binary = audio/wav from server; play it
+      const blob = new Blob([ev.data], { type: 'audio/wav' });
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      // Ensure Autoplay works after user gesture (click Start once)
+      audio.play().catch(err => log('Audio play error: ' + err));
+      audio.onended = () => URL.revokeObjectURL(url);
+    };
+
+    // Utility: encode Float32 PCM (16kHz mono) to WAV (PCM16)
+    function floatTo16BitPCM(float32) {
+      const out = new Int16Array(float32.length);
+      for (let i = 0; i < float32.length; i++) {
+        let s = Math.max(-1, Math.min(1, float32[i]));
+        out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+      return out;
+    }
+    function wavEncodePCM16(float32, sampleRate = 16000) {
+      const pcm16 = floatTo16BitPCM(float32);
+      const bytesPerSample = 2;
+      const blockAlign = 1 * bytesPerSample;
+      const byteRate = sampleRate * blockAlign;
+
+      const buffer = new ArrayBuffer(44 + pcm16.length * bytesPerSample);
+      const view = new DataView(buffer);
+
+      // RIFF header
+      let p = 0;
+      function writeString(s) { for (let i = 0; i < s.length; i++) view.setUint8(p++, s.charCodeAt(i)); }
+      function writeUint32(v) { view.setUint32(p, v, true); p += 4; }
+      function writeUint16(v) { view.setUint16(p, v, true); p += 2; }
+
+      writeString('RIFF');
+      writeUint32(36 + pcm16.length * bytesPerSample);
+      writeString('WAVE');
+
+      writeString('fmt ');
+      writeUint32(16); // PCM
+      writeUint16(1);  // PCM format
+      writeUint16(1);  // channels
+      writeUint32(sampleRate);
+      writeUint32(byteRate);
+      writeUint16(blockAlign);
+      writeUint16(16); // bits per sample
+
+      writeString('data');
+      writeUint32(pcm16.length * bytesPerSample);
+
+      // PCM samples
+      for (let i = 0; i < pcm16.length; i++) view.setInt16(p + i * 2, pcm16[i], true);
+
+      return buffer;
+    }
+
+    // VAD setup (script-tag usage; supply CDN paths explicitly)
+    // From Ricky VAD quick start
+    // onnxWASMBasePath/baseAssetPath help the lib fetch required assets from the CDN. :contentReference[oaicite:7]{index=7}
+    let micVad = null;
+    let running = false;
+
+    async function startVad() {
+      if (micVad) return;
+      micVad = await vad.MicVAD.new({
+        onSpeechStart: () => log('🎤 Speech start'),
+        onSpeechEnd: async (audioFloat32) => {
+          log('🛑 Speech end — sending segment...');
+          // Encode to WAV and send as base64 JSON
+          const wavBuf = wavEncodePCM16(audioFloat32, 16000);
+          const blob = new Blob([wavBuf], { type: 'audio/wav' });
+          const reader = new FileReader();
+          reader.onload = () => {
+            const base64 = String(reader.result).split(',')[1];
+            ws.send(JSON.stringify({ type: 'user_audio', base64 }));
+          };
+          reader.readAsDataURL(blob);
+        },
+        onnxWASMBasePath: "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/",
+        baseAssetPath: "https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.27/dist/"
+      });
+      await micVad.start(); // prompts mic permissions & begins processing
+      running = true;
+      log('✅ VAD started. Speak a sentence, then pause.');
+    }
+
+    async function stopVad() {
+      if (!micVad) return;
+      await micVad.pause?.(); // best effort; pause exists in recent versions
+      micVad = null;
+      running = false;
+      log('⏸️ VAD stopped.');
+    }
+
+    document.getElementById('toggle').onclick = async () => {
+      if (!running) {
+        await startVad();
+        document.getElementById('toggle').textContent = 'Stop';
+      } else {
+        await stopVad();
+        document.getElementById('toggle').textContent = 'Start';
+      }
+    };
+  </script>
+</body>
+</html>
